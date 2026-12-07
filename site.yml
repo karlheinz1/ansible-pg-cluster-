@@ -1,0 +1,232 @@
+---
+# =============================================================================
+# site.yml - PostgreSQL on RHEL 9 with pgBackRest
+#            * primary + standby (backup FROM the standby)    -> group pg_primary / pg_standby
+#            * standalone servers (no standby)                -> group pg_standalone
+#
+# ONE playbook, one switch. Choose what this run touches with pg_scope:
+#
+#   ansible-playbook site.yml                          # all   : pair + standalone servers (default)
+#   ansible-playbook site.yml -e pg_scope=cluster      # only the primary/standby pair
+#   ansible-playbook site.yml -e pg_scope=standalone   # only the standalone servers
+#
+# (add --ask-vault-pass or --vault-password-file to each)
+#
+# pg_scope=standalone needs the backup host (the standby of the pair) to exist
+# already, because the standalone servers are backed up into its repository.
+# Build the pair first; after that the two scopes can be run independently.
+#
+# Order matters. The plays run top to bottom:
+#   plan  decide which hosts this run touches (from pg_scope)
+#   0     pre-flight checks
+#   1     install packages
+#   2     build the PRIMARY and/or the STANDALONE servers, in parallel
+#   3     build the STANDBY (pg_basebackup from the primary)
+#   4     pgBackRest config + SSH trust
+#   5     stanza create, check, first full backup, cron schedule
+#   6     verification report
+#
+# Hosts per play and scope:
+#   play            all                    cluster                standalone
+#   0,1,4,6         every host             primary + standby      standalone + standby (backup host)
+#   2               primary + standalone   primary                standalone
+#   3               standby                standby                (skipped)
+#   5               standby + standalone   standby                standby + standalone
+#
+# Finer control still works on top of the scope:
+#   --tags   preflight install primary standalone standby pgbackrest stanza verify
+#   --limit  pgdb03.example.com,pgdb02.example.com   (e.g. one new standalone server + the backup host)
+#   --check --diff   (limited: later stages depend on earlier ones having really run)
+# =============================================================================
+
+# ---------------------------------------------------------------- plan
+# Runs on the controller only. It puts hosts into the dynamic groups run_all,
+# run_build, run_standby and run_stanza; every later play targets those groups.
+# "-e pg_scope=..." (extra variable) wins over the default below.
+- name: "Plan: decide which hosts this run touches (pg_scope)"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tags: [always]
+  vars:
+    scope: "{{ pg_scope | default('all') }}"
+    cluster_on: "{{ scope in ['all', 'cluster'] }}"
+    standalone_on: "{{ scope in ['all', 'standalone'] }}"
+    primaries: "{{ groups['pg_primary'] }}"
+    standbys: "{{ groups['pg_standby'] }}"
+    standalones: "{{ groups.get('pg_standalone', []) }}"
+  tasks:
+    - name: Check the scope value
+      ansible.builtin.assert:
+        that: scope in ['all', 'cluster', 'standalone']
+        fail_msg: "pg_scope must be all, cluster or standalone (got '{{ scope }}')."
+
+    - name: Scope standalone needs at least one standalone host
+      ansible.builtin.assert:
+        that: standalones | length > 0
+        fail_msg: "pg_scope=standalone, but the inventory has no hosts in pg_standalone."
+      when: scope == 'standalone'
+
+    # Pre-flight, install, pgBackRest config/SSH and verification
+    - name: Select hosts for plays 0, 1, 4 and 6
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: run_all
+      loop: "{{ ((primaries if cluster_on | bool else []) + (standalones if standalone_on | bool else []) + standbys) | unique }}"
+
+    # Play 2: who gets initdb
+    - name: Select hosts for play 2 (build)
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: run_build
+      loop: "{{ (primaries if cluster_on | bool else []) + (standalones if standalone_on | bool else []) }}"
+
+    # Play 3: the standby is only built together with the pair
+    - name: Select hosts for play 3 (standby)
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: run_standby
+      loop: "{{ standbys if cluster_on | bool else [] }}"
+
+    # Play 5: stanzas. The backup host (a standby) manages the pair's stanza and,
+    # with a posix repository, the standalone stanzas; standalone hosts run for S3.
+    - name: Select hosts for play 5 (stanzas)
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: run_stanza
+      loop: "{{ (standbys + (standalones if standalone_on | bool else [])) | unique }}"
+
+    - name: Show the plan
+      ansible.builtin.debug:
+        msg:
+          - "pg_scope = {{ scope }}"
+          - "pre-flight / install / pgBackRest config / verify: {{ ((primaries if cluster_on | bool else []) + (standalones if standalone_on | bool else []) + standbys) | unique | join(', ') }}"
+          - "build (initdb): {{ ((primaries if cluster_on | bool else []) + (standalones if standalone_on | bool else [])) | join(', ') | default('none', true) }}"
+          - "standby build: {{ (standbys if cluster_on | bool else []) | join(', ') | default('none', true) }}"
+
+# ---------------------------------------------------------------- 0
+- name: "0. Pre-flight checks"
+  hosts: run_all
+  gather_facts: true
+  become: false
+  tags: [always, preflight]
+  tasks:
+    - name: Verify OS, inventory layout and that the vault variables are loaded
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['os_family'] == 'RedHat'
+          - ansible_facts['distribution_major_version'] == '9'
+          - groups['pg_primary'] | length == 1
+          - groups['pg_standby'] | length >= 1
+          - pgbackrest_backup_host in groups['pg_standby']
+          - (groups.get('pg_standalone', []) | intersect(groups['pg_primary'] + groups['pg_standby'])) | length == 0
+          - vault_postgres_superuser_password is defined
+          - vault_replication_password is defined
+          - vault_monitoring_password is defined
+          - vault_pgbackrest_cipher_pass is defined
+        fail_msg: >-
+          Pre-flight failed. Needs RHEL 9, one host in pg_primary, at least one in
+          pg_standby, the backup host inside pg_standby, no host that is both
+          standalone and part of the cluster, and vault.yml loaded
+          (use --ask-vault-pass or --vault-password-file).
+        success_msg: "Pre-flight OK"
+
+    # Each stanza is a separate backup set in the shared repository, so names must differ.
+    - name: Every pgBackRest stanza name must be unique
+      ansible.builtin.assert:
+        that: (all_stanzas | unique | length) == (all_stanzas | length)
+        fail_msg: "Duplicate pgBackRest stanza names: {{ all_stanzas }}"
+      vars:
+        all_stanzas: >-
+          {{ [hostvars[groups['pg_primary'][0]]['pgbackrest_stanza']]
+             + (groups.get('pg_standalone', []) | map('extract', hostvars, 'pgbackrest_stanza') | list) }}
+      run_once: true
+
+# ---------------------------------------------------------------- 1
+- name: "1. Install PostgreSQL and pgBackRest"
+  hosts: run_all
+  become: true
+  tags: [install]
+  tasks:
+    - name: Run role tasks postgresql/install
+      ansible.builtin.import_role:
+        name: postgresql
+        tasks_from: install
+
+# ---------------------------------------------------------------- 2
+- name: "2. Build the primary and/or the standalone servers"
+  # One play, two kinds of host, built in parallel. Which of them are in the play
+  # is decided by pg_scope (group run_build). The tags sit on the tasks, so
+  # --tags primary and --tags standalone still select only their own hosts' work.
+  # The standby (play 3) waits: it clones from the primary built here.
+  hosts: run_build
+  become: true
+  tasks:
+    - name: Primary build (initdb, config, replication role, slots)
+      ansible.builtin.import_role:
+        name: postgresql
+        tasks_from: primary
+      when: inventory_hostname in groups['pg_primary']
+      tags: [primary]
+
+    - name: Standalone build (initdb, config, no replication)
+      ansible.builtin.import_role:
+        name: postgresql
+        tasks_from: standalone
+      when: inventory_hostname in groups.get('pg_standalone', [])
+      tags: [standalone]
+
+# ---------------------------------------------------------------- 3
+# Never re-run this play against a standby that has been promoted: fix the
+# inventory first (README, "Failover / switchover").
+# Skipped with pg_scope=standalone (run_standby is empty; Ansible may print a
+# harmless "Could not match supplied host pattern" warning).
+- name: "3. Build the standby"
+  hosts: run_standby
+  become: true
+  tags: [standby]
+  tasks:
+    - name: Run role tasks postgresql/standby
+      ansible.builtin.import_role:
+        name: postgresql
+        tasks_from: standby
+
+# ---------------------------------------------------------------- 4
+- name: "4. pgBackRest configuration and SSH trust"
+  hosts: run_all
+  become: true
+  tags: [pgbackrest]
+  tasks:
+    - name: Run role tasks pgbackrest/configure
+      ansible.builtin.import_role:
+        name: pgbackrest
+        tasks_from: configure
+
+# ---------------------------------------------------------------- 5
+# Runs on the backup host (the pair's stanza and/or, with a posix repository, the
+# standalone stanzas - depending on pg_scope) and, only for an S3 repository, on
+# each standalone server for its own stanza.
+- name: "5. Stanza, check, first backup and schedule"
+  hosts: run_stanza
+  become: true
+  tags: [stanza]
+  tasks:
+    - name: Run role tasks pgbackrest/stanza
+      ansible.builtin.import_role:
+        name: pgbackrest
+        tasks_from: stanza
+      when: >-
+        inventory_hostname == pgbackrest_backup_host
+        or (inventory_hostname in groups.get('pg_standalone', []) and pgbackrest_repo_type == 's3')
+
+# ---------------------------------------------------------------- 6
+- name: "6. Verification report"
+  hosts: run_all
+  become: true
+  tags: [verify]
+  tasks:
+    - name: Run role tasks pgbackrest/verify
+      ansible.builtin.import_role:
+        name: pgbackrest
+        tasks_from: verify
